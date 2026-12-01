@@ -1,0 +1,255 @@
+"""Telegram-бот German Genie: приветствие + бесплатный пробный файл,
+через час — предложение купить курс (оплата по ссылке Stripe).
+
+Тексты сообщений лежат в texts.toml — их можно менять без правки кода.
+Настройки задаются переменными окружения (см. .env.example).
+"""
+
+import asyncio
+import logging
+import os
+import re
+import sqlite3
+import time
+import tomllib
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+
+# ---------- настройки ----------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+STRIPE_PAYMENT_LINK = os.getenv("STRIPE_PAYMENT_LINK", "")
+ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "0") or 0)
+OFFER_DELAY_MINUTES = float(os.getenv("OFFER_DELAY_MINUTES", "60"))
+TRIAL_FILE = Path(os.getenv("TRIAL_FILE", str(BASE_DIR / "files" / "probe.pdf")))
+DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "bot.db"))
+CHECK_INTERVAL_SECONDS = 30
+
+TEXTS = tomllib.loads((BASE_DIR / "texts.toml").read_text(encoding="utf-8"))
+
+log = logging.getLogger("germangenie-bot")
+
+
+# ---------- база подписчиков (SQLite) ----------
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS users (
+                user_id      INTEGER PRIMARY KEY,
+                first_name   TEXT,
+                username     TEXT,
+                source       TEXT,
+                started_at   REAL,
+                offer_due_at REAL,
+                offer_sent_at REAL,
+                stopped      INTEGER DEFAULT 0
+            )"""
+        )
+
+
+def register_user(user_id: int, first_name: str, username: str | None, source: str | None) -> bool:
+    """Сохраняет подписчика. Возвращает True, если человек новый."""
+    now = time.time()
+    due = now + OFFER_DELAY_MINUTES * 60
+    with db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO users (user_id, first_name, username, source, started_at, offer_due_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, first_name, username, source, now, due),
+            )
+            return True
+        # Повторный /start: снова подписываем; предложение — только если ещё не отправлялось.
+        conn.execute(
+            "UPDATE users SET stopped = 0, first_name = ?, username = ?, "
+            "offer_due_at = CASE WHEN offer_sent_at IS NULL THEN ? ELSE offer_due_at END "
+            "WHERE user_id = ?",
+            (first_name, username, due, user_id),
+        )
+        return False
+
+
+def stop_user(user_id: int) -> None:
+    with db() as conn:
+        conn.execute("UPDATE users SET stopped = 1 WHERE user_id = ?", (user_id,))
+
+
+def due_offers() -> list[sqlite3.Row]:
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM users WHERE stopped = 0 AND offer_sent_at IS NULL AND offer_due_at <= ?",
+            (time.time(),),
+        ).fetchall()
+
+
+def mark_offer_sent(user_id: int) -> None:
+    with db() as conn:
+        conn.execute("UPDATE users SET offer_sent_at = ? WHERE user_id = ?", (time.time(), user_id))
+
+
+def stats() -> dict:
+    with db() as conn:
+        q = lambda sql: conn.execute(sql).fetchone()[0]  # noqa: E731
+        return {
+            "total": q("SELECT COUNT(*) FROM users"),
+            "active": q("SELECT COUNT(*) FROM users WHERE stopped = 0"),
+            "offers": q("SELECT COUNT(*) FROM users WHERE offer_sent_at IS NOT NULL"),
+        }
+
+
+# ---------- вспомогательное ----------
+def payment_url(user_id: int) -> str:
+    """Ссылка Stripe с id пользователя — в Stripe будет видно, кто из бота оплатил."""
+    sep = "&" if "?" in STRIPE_PAYMENT_LINK else "?"
+    return f"{STRIPE_PAYMENT_LINK}{sep}client_reference_id=tg{user_id}"
+
+
+def buy_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=TEXTS["buy_button"], url=payment_url(user_id))]]
+    )
+
+
+def user_label(first_name: str | None, username: str | None, user_id: int) -> str:
+    name = first_name or "Без имени"
+    at = f" @{username}" if username else ""
+    return f"{name}{at} (id {user_id})"
+
+
+async def notify_admin(bot: Bot, text: str) -> None:
+    if not ADMIN_CHAT_ID:
+        return
+    try:
+        await bot.send_message(ADMIN_CHAT_ID, text, parse_mode=None)
+    except Exception:  # уведомление админу не должно ломать работу бота
+        log.exception("Не удалось отправить уведомление администратору")
+
+
+async def send_offer(bot: Bot, user_id: int) -> None:
+    await bot.send_message(user_id, TEXTS["offer"], reply_markup=buy_keyboard(user_id))
+
+
+# ---------- обработчики ----------
+dp = Dispatcher()
+
+
+@dp.message(CommandStart())
+async def on_start(message: Message, command: CommandObject, bot: Bot) -> None:
+    user = message.from_user
+    source = command.args  # t.me/ВашБот?start=site -> "site"
+    is_new = register_user(user.id, user.first_name, user.username, source)
+
+    await message.answer(TEXTS["welcome"].format(name=user.first_name or ""))
+
+    if TRIAL_FILE.is_file():
+        await message.answer_document(FSInputFile(TRIAL_FILE), caption=TEXTS["trial_caption"])
+    else:
+        log.warning("Пробный файл не найден: %s", TRIAL_FILE)
+        await message.answer(TEXTS["trial_missing"])
+
+    if is_new:
+        src = f", источник: {source}" if source else ""
+        await notify_admin(bot, f"🆕 Новый подписчик: {user_label(user.first_name, user.username, user.id)}{src}")
+
+
+@dp.message(Command("stop"))
+async def on_stop(message: Message) -> None:
+    stop_user(message.from_user.id)
+    await message.answer(TEXTS["stopped"])
+
+
+@dp.message(Command("buy"))
+async def on_buy(message: Message) -> None:
+    await message.answer(TEXTS["offer"], reply_markup=buy_keyboard(message.from_user.id))
+
+
+@dp.message(Command("stats"), F.from_user.id == ADMIN_CHAT_ID)
+async def on_stats(message: Message) -> None:
+    s = stats()
+    await message.answer(
+        f"Подписчиков всего: {s['total']}\nАктивных: {s['active']}\nПолучили предложение: {s['offers']}",
+        parse_mode=None,
+    )
+
+
+REPLY_ID_RE = re.compile(r"\(id (\d+)\)")
+
+
+@dp.message(F.from_user.id == ADMIN_CHAT_ID, F.reply_to_message)
+async def on_admin_reply(message: Message, bot: Bot) -> None:
+    """Админ отвечает (Reply) на пересланный вопрос — ответ уходит клиенту."""
+    m = REPLY_ID_RE.search(message.reply_to_message.text or "")
+    if not m:
+        await message.answer("Не нашла id клиента в сообщении, на которое вы ответили.", parse_mode=None)
+        return
+    try:
+        await bot.copy_message(int(m.group(1)), message.chat.id, message.message_id)
+        await message.answer("✅ Отправлено", parse_mode=None)
+    except (TelegramForbiddenError, TelegramBadRequest) as e:
+        await message.answer(f"Не удалось отправить: {e}", parse_mode=None)
+
+
+@dp.message()
+async def on_any_message(message: Message, bot: Bot) -> None:
+    """Вопрос клиента пересылается администратору."""
+    user = message.from_user
+    if ADMIN_CHAT_ID and user.id != ADMIN_CHAT_ID:
+        body = message.text or message.caption or "[вложение без текста]"
+        await notify_admin(
+            bot,
+            f"💬 Вопрос от {user_label(user.first_name, user.username, user.id)}:\n\n{body}\n\n"
+            "Чтобы ответить — нажмите «Ответить» (Reply) на это сообщение.",
+        )
+    await message.answer(TEXTS["question_received"])
+
+
+# ---------- отложенная отправка предложения ----------
+async def offer_scheduler(bot: Bot) -> None:
+    while True:
+        for row in due_offers():
+            uid = row["user_id"]
+            try:
+                await send_offer(bot, uid)
+                mark_offer_sent(uid)
+            except TelegramForbiddenError:  # пользователь заблокировал бота
+                stop_user(uid)
+            except Exception:
+                log.exception("Ошибка при отправке предложения %s", uid)
+            await asyncio.sleep(0.05)  # бережём лимиты Telegram
+        await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    missing = [n for n, v in (("BOT_TOKEN", BOT_TOKEN), ("STRIPE_PAYMENT_LINK", STRIPE_PAYMENT_LINK)) if not v]
+    if missing:
+        raise SystemExit(f"Не заданы переменные окружения: {', '.join(missing)}")
+
+    init_db()
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    asyncio.create_task(offer_scheduler(bot))
+    log.info("Бот запущен")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
