@@ -7,10 +7,10 @@ welcome = """
 Привет, {name}! 👋
 
 Я — помощник <b>German Genie</b>. Здесь вы получите бесплатную часть урока из курса
-<b>«Жизнь в Германии» (уровень B2)</b>:
+<b>«Angekommen!»</b> — немецкий B2 для жизни в Германии:
 <b>Deutsche Dinge, die für Ausländer unfassbar sind</b> 🇩🇪
 
-Видео, вокабуляр, мини-задания — и как урок выглядит на платформе Edvibe.
+Вокабуляр, видео, мини-задания — и как урок выглядит на платформе Edvibe.
 
 Ловите файл ниже 👇
 
@@ -19,7 +19,7 @@ welcome = """
 
 trial_caption = """
 🎁 Пробный урок «Deutsche Dinge, die für Ausländer unfassbar sind» (B2).
-Начните с видео — ссылка и QR-код внутри.
+Сначала вокабуляр, потом видео — ссылка и QR-код внутри.
 """
 
 trial_missing = """
@@ -29,14 +29,14 @@ trial_missing = """
 offer = """
 Как вам урок? 🙂
 
-В файле была только часть. Полный курс <b>«Жизнь в Германии» (B2)</b> — <b>6 уроков</b> на платформе Edvibe:
+В файле была только часть. Полный курс <b>«Angekommen!»</b> — немецкий B2 для жизни в Германии, <b>6 уроков</b> на платформе Edvibe:
 
-1️⃣ <b>Deutsche Dinge, die für Ausländer unfassbar sind</b> — полная версия
-2️⃣ <b>Trinkgeld</b> — чаевые по-немецки
-3️⃣ <b>Welche Jobs gibt es noch in 10 Jahren?</b> — профессии будущего
-4️⃣ <b>Bewerbungsgespräch</b> — собеседование
-5️⃣ <b>Nachbarn, die jeder kennt</b> — соседи, которых знает каждый
-6️⃣ <b>Wie geht gutes Benehmen?</b> — этикет по-немецки
+1️⃣ <b>Deutsche Dinge, die für Ausländer unfassbar sind</b> (полная версия)
+2️⃣ <b>Trinkgeld</b>
+3️⃣ <b>Welche Jobs gibt es noch in 10 Jahren?</b>
+4️⃣ <b>Bewerbungsgespräch</b>
+5️⃣ <b>Nachbarn, die jeder kennt</b>
+6️⃣ <b>Wie geht gutes Benehmen?</b>
 
 В каждом уроке: видео, вокабуляр B2 с озвучкой и интерактивные упражнения с автопроверкой.
 
