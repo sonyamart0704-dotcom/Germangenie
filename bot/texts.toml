@@ -7,7 +7,7 @@ welcome = """
 Привет, {name}! 👋
 
 Я — помощник <b>German Genie</b>. Здесь вы получите бесплатную часть урока из курса
-<b>«Angekommen!»</b> — немецкий B2 для жизни в Германии:
+<b>«Mittendrin»</b> — немецкий B2 для жизни в Германии:
 <b>Deutsche Dinge, die für Ausländer unfassbar sind</b> 🇩🇪
 
 Вокабуляр, видео, мини-задания — и как урок выглядит на платформе Edvibe.
@@ -29,7 +29,7 @@ trial_missing = """
 offer = """
 Как вам урок? 🙂
 
-В файле была только часть. Полный курс <b>«Angekommen!»</b> — немецкий B2 для жизни в Германии, <b>6 уроков</b> на платформе Edvibe:
+В файле была только часть. Полный курс <b>«Mittendrin»</b> — немецкий B2 для жизни в Германии, <b>6 уроков</b> на платформе Edvibe:
 
 1️⃣ <b>Deutsche Dinge, die für Ausländer unfassbar sind</b> (полная версия)
 2️⃣ <b>Trinkgeld</b>
