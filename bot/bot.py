@@ -191,6 +191,17 @@ async def on_stats(message: Message) -> None:
     )
 
 
+@dp.message(Command("reset"), F.from_user.id == ADMIN_CHAT_ID)
+async def on_reset(message: Message) -> None:
+    """Только для админа: сбросить себя, чтобы заново пройти сценарий как новый клиент."""
+    with db() as conn:
+        conn.execute("DELETE FROM users WHERE user_id = ?", (message.from_user.id,))
+    await message.answer(
+        f"Сброшено. Нажмите /start — предложение придёт через {OFFER_DELAY_MINUTES:g} мин.",
+        parse_mode=None,
+    )
+
+
 REPLY_ID_RE = re.compile(r"\(id (\d+)\)")
 
 
