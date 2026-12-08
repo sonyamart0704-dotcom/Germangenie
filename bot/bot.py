@@ -1,5 +1,6 @@
 """Telegram-бот German Genie: приветствие + бесплатный пробный файл,
-через час — предложение купить курс (оплата по ссылке Stripe).
+через час — предложение купить курс (оплата по ссылке Stripe),
+через сутки — напоминание тем, кто не купил.
 
 Тексты сообщений лежат в texts.toml — их можно менять без правки кода.
 Настройки задаются переменными окружения (см. .env.example).
@@ -33,6 +34,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 STRIPE_PAYMENT_LINK = os.getenv("STRIPE_PAYMENT_LINK", "")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "0") or 0)
 OFFER_DELAY_MINUTES = float(os.getenv("OFFER_DELAY_MINUTES", "60"))
+# Через сколько часов после предложения напомнить тем, кто не купил (0 — не напоминать)
+REMINDER_DELAY_HOURS = float(os.getenv("REMINDER_DELAY_HOURS", "24"))
 TRIAL_FILE = Path(os.getenv("TRIAL_FILE", str(BASE_DIR / "files" / "probe.pdf")))
 DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "bot.db"))
 CHECK_INTERVAL_SECONDS = 30
@@ -63,6 +66,12 @@ def init_db() -> None:
                 stopped      INTEGER DEFAULT 0
             )"""
         )
+        # Новые колонки для уже существующей базы
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        if "reminder_sent_at" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN reminder_sent_at REAL")
+        if "paid" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN paid INTEGER DEFAULT 0")
 
 
 def register_user(user_id: int, first_name: str, username: str | None, source: str | None) -> bool:
@@ -101,6 +110,27 @@ def due_offers() -> list[sqlite3.Row]:
         ).fetchall()
 
 
+def due_reminders() -> list[sqlite3.Row]:
+    if REMINDER_DELAY_HOURS <= 0:
+        return []
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM users WHERE stopped = 0 AND paid = 0 AND offer_sent_at IS NOT NULL "
+            "AND reminder_sent_at IS NULL AND offer_sent_at <= ?",
+            (time.time() - REMINDER_DELAY_HOURS * 3600,),
+        ).fetchall()
+
+
+def mark_reminder_sent(user_id: int) -> None:
+    with db() as conn:
+        conn.execute("UPDATE users SET reminder_sent_at = ? WHERE user_id = ?", (time.time(), user_id))
+
+
+def mark_paid(user_id: int) -> bool:
+    with db() as conn:
+        return conn.execute("UPDATE users SET paid = 1 WHERE user_id = ?", (user_id,)).rowcount > 0
+
+
 def mark_offer_sent(user_id: int) -> None:
     with db() as conn:
         conn.execute("UPDATE users SET offer_sent_at = ? WHERE user_id = ?", (time.time(), user_id))
@@ -113,6 +143,8 @@ def stats() -> dict:
             "total": q("SELECT COUNT(*) FROM users"),
             "active": q("SELECT COUNT(*) FROM users WHERE stopped = 0"),
             "offers": q("SELECT COUNT(*) FROM users WHERE offer_sent_at IS NOT NULL"),
+            "reminders": q("SELECT COUNT(*) FROM users WHERE reminder_sent_at IS NOT NULL"),
+            "paid": q("SELECT COUNT(*) FROM users WHERE paid = 1"),
         }
 
 
@@ -186,7 +218,8 @@ async def on_buy(message: Message) -> None:
 async def on_stats(message: Message) -> None:
     s = stats()
     await message.answer(
-        f"Подписчиков всего: {s['total']}\nАктивных: {s['active']}\nПолучили предложение: {s['offers']}",
+        f"Подписчиков всего: {s['total']}\nАктивных: {s['active']}\nПолучили предложение: {s['offers']}\n"
+        f"Получили напоминание: {s['reminders']}\nОтмечены как купившие: {s['paid']}",
         parse_mode=None,
     )
 
@@ -200,6 +233,25 @@ async def on_reset(message: Message) -> None:
         f"Сброшено. Нажмите /start — предложение придёт через {OFFER_DELAY_MINUTES:g} мин.",
         parse_mode=None,
     )
+
+
+@dp.message(Command("paid"), F.from_user.id == ADMIN_CHAT_ID)
+async def on_paid(message: Message, command: CommandObject, bot: Bot) -> None:
+    """Только для админа: /paid 123456789 (или tg123456789 из Stripe) — отметить покупку.
+    Клиент получит благодарность, и напоминание ему уже не придёт."""
+    m = re.fullmatch(r"\s*(?:tg)?(\d+)\s*", command.args or "")
+    if not m:
+        await message.answer("Напишите так: /paid 123456789 (ID из Stripe, можно с tg)", parse_mode=None)
+        return
+    uid = int(m.group(1))
+    if not mark_paid(uid):
+        await message.answer(f"Подписчик с id {uid} не найден.", parse_mode=None)
+        return
+    try:
+        await bot.send_message(uid, TEXTS["paid_thanks"])
+        await message.answer(f"✅ id {uid} отмечен как купивший, благодарность отправлена.", parse_mode=None)
+    except (TelegramForbiddenError, TelegramBadRequest) as e:
+        await message.answer(f"Отмечен как купивший, но сообщение не дошло: {e}", parse_mode=None)
 
 
 REPLY_ID_RE = re.compile(r"\(id (\d+)\)")
@@ -246,6 +298,16 @@ async def offer_scheduler(bot: Bot) -> None:
             except Exception:
                 log.exception("Ошибка при отправке предложения %s", uid)
             await asyncio.sleep(0.05)  # бережём лимиты Telegram
+        for row in due_reminders():
+            uid = row["user_id"]
+            try:
+                await bot.send_message(uid, TEXTS["reminder"], reply_markup=buy_keyboard(uid))
+                mark_reminder_sent(uid)
+            except TelegramForbiddenError:
+                stop_user(uid)
+            except Exception:
+                log.exception("Ошибка при отправке напоминания %s", uid)
+            await asyncio.sleep(0.05)
         await asyncio.sleep(CHECK_INTERVAL_SECONDS)
 
 
