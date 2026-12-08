@@ -226,6 +226,11 @@ async def on_stop(message: Message) -> None:
     await message.answer(TEXTS["stopped"])
 
 
+@dp.message(Command("help"))
+async def on_help(message: Message) -> None:
+    await message.answer(TEXTS["help"])
+
+
 @dp.message(Command("buy"))
 async def on_buy(message: Message) -> None:
     await message.answer(TEXTS["offer"], reply_markup=buy_keyboard(message.from_user.id))
