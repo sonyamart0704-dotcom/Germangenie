@@ -13,6 +13,8 @@ import re
 import sqlite3
 import time
 import tomllib
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -36,6 +38,11 @@ ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "0") or 0)
 OFFER_DELAY_MINUTES = float(os.getenv("OFFER_DELAY_MINUTES", "60"))
 # Через сколько часов после предложения напомнить тем, кто не купил (0 — не напоминать)
 REMINDER_DELAY_HOURS = float(os.getenv("REMINDER_DELAY_HOURS", "24"))
+# Тихие часы: с QUIET_START до QUIET_END бот не присылает предложения и напоминания
+# (они уйдут утром). Одинаковые значения — тихие часы выключены.
+QUIET_START = int(os.getenv("QUIET_START", "22"))
+QUIET_END = int(os.getenv("QUIET_END", "9"))
+TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Europe/Berlin"))
 TRIAL_FILE = Path(os.getenv("TRIAL_FILE", str(BASE_DIR / "files" / "probe.pdf")))
 DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "bot.db"))
 CHECK_INTERVAL_SECONDS = 30
@@ -149,6 +156,16 @@ def stats() -> dict:
 
 
 # ---------- вспомогательное ----------
+def is_quiet_time(now: datetime | None = None) -> bool:
+    if QUIET_START == QUIET_END:
+        return False
+    hour = (now or datetime.now(TIMEZONE)).hour
+    if QUIET_START < QUIET_END:
+        return QUIET_START <= hour < QUIET_END
+    return hour >= QUIET_START or hour < QUIET_END  # через полночь, например 22–9
+
+
+
 def payment_url(user_id: int) -> str:
     """Ссылка Stripe с id пользователя — в Stripe будет видно, кто из бота оплатил."""
     sep = "&" if "?" in STRIPE_PAYMENT_LINK else "?"
@@ -217,9 +234,13 @@ async def on_buy(message: Message) -> None:
 @dp.message(Command("stats"), F.from_user.id == ADMIN_CHAT_ID)
 async def on_stats(message: Message) -> None:
     s = stats()
+    conv = f"{s['paid'] / s['offers'] * 100:.0f}%" if s["offers"] else "—"
     await message.answer(
         f"Подписчиков всего: {s['total']}\nАктивных: {s['active']}\nПолучили предложение: {s['offers']}\n"
-        f"Получили напоминание: {s['reminders']}\nОтмечены как купившие: {s['paid']}",
+        f"Получили напоминание: {s['reminders']}\nОтмечены как купившие: {s['paid']}\n"
+        f"Конверсия (купили / получили предложение): {conv}\n"
+        f"Предложение через {OFFER_DELAY_MINUTES:g} мин, напоминание через {REMINDER_DELAY_HOURS:g} ч, "
+        f"тихие часы {QUIET_START}:00–{QUIET_END}:00",
         parse_mode=None,
     )
 
@@ -288,6 +309,9 @@ async def on_any_message(message: Message, bot: Bot) -> None:
 # ---------- отложенная отправка предложения ----------
 async def offer_scheduler(bot: Bot) -> None:
     while True:
+        if is_quiet_time():
+            await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+            continue
         for row in due_offers():
             uid = row["user_id"]
             try:
