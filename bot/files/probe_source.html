@@ -58,7 +58,11 @@
   .price { margin-top: 5mm; border: 1px solid var(--accent); border-radius: 3mm; padding: 4mm 4.5mm; }
   .price .big { font-family: "Bitstream Charter", serif; font-size: 22pt; color: var(--accent); }
   .final .footer { color: #bba892; border-color: #5a4636; }
-  .shot { width: 100%; border: 1px solid var(--line); border-radius: 3mm; display: block; margin: 1.5mm 0 3mm; }
+  .frame { position: relative; border: 1px dashed #b9a58f; border-radius: 3mm; padding: 4mm 2mm 2mm; background: #f1e9dd; margin: 2.5mm 0 4mm; }
+  .frame img { width: 100%; display: block; border-radius: 2mm; opacity: .9; }
+  .frame .badge { position: absolute; top: -2.6mm; left: 3mm; background: var(--ink); color: #fbf6ef;
+    font-size: 7.5pt; padding: .4mm 2.2mm; border-radius: 2mm; letter-spacing: .03em; }
+  .wendungen { border-left: 2px solid var(--accent); padding: 1mm 0 1mm 3mm; margin-bottom: 2.5mm; font-style: italic; }
   .cap { font-size: 8.5pt; color: var(--muted); margin-bottom: 1mm; }
   .video { display: flex; gap: 4.5mm; align-items: center; background: var(--ink); color: #fbf6ef;
     border-radius: 3mm; padding: 4.5mm; margin: 2mm 0 4mm; text-decoration: none; }
@@ -102,7 +106,7 @@
 <section class="page">
   <div class="kicker">Schritt 2 · Video</div>
   <h2>Schau dir das Video an :)</h2>
-  <p class="lead">Нажмите на карточку или отсканируйте QR-код камерой телефона.</p>
+  <p class="lead">👉 Эта карточка нажимается — откроется видео на YouTube. Или отсканируйте QR-код камерой телефона.</p>
   <a class="video" href="https://www.youtube.com/watch?v=ag7HnhBQHZI">
     <img src="assets/qr.svg" alt="QR">
     <div><div class="play">▶ Video ansehen</div><small>https://www.youtube.com/watch?v=ag7HnhBQHZI</small></div>
@@ -124,14 +128,15 @@
 <section class="page">
   <div class="kicker">Schritt 3 · Probier es selbst</div>
   <h2>Mini-Übungen</h2>
+  <p class="lead">Выполните в уме или на листе бумаги — ответы внизу страницы.</p>
   <h3>1. Richtig oder falsch?</h3>
   <table class="tf">
-    <tr><td>Mettbrötchen sind in vielen Ländern bekannt.</td><td>richtig / falsch</td></tr>
-    <tr><td>In Deutschland wird Müll in mehrere Tonnen getrennt.</td><td>richtig / falsch</td></tr>
-    <tr><td>Kippfenster sind in vielen Ländern weit verbreitet.</td><td>richtig / falsch</td></tr>
+    <tr><td>Mettbrötchen sind in vielen Ländern bekannt.</td><td>richtig oder falsch?</td></tr>
+    <tr><td>In Deutschland wird Müll in mehrere Tonnen getrennt.</td><td>richtig oder falsch?</td></tr>
+    <tr><td>Kippfenster sind in vielen Ländern weit verbreitet.</td><td>richtig oder falsch?</td></tr>
   </table>
   <h3>2. Setze die passende Wendung ein.</h3>
-  <div class="chips"><span>Mit Abstand auf Platz 1 liegt</span><span>Fairerweise muss man sagen,</span><span>Bekanntlich gilt, dass</span></div>
+  <div class="wendungen">Mit Abstand auf Platz 1 liegt · Fairerweise muss man sagen, · Bekanntlich gilt, dass</div>
   <ol>
     <li><span class="gap"></span> Deutschland beim Recycling.</li>
     <li><span class="gap"></span> Supermärkte sonntags geschlossen sind.</li>
@@ -148,16 +153,16 @@
 <section class="page">
   <div class="kicker">So sieht die Lektion auf Edvibe aus</div>
   <h2>Полный урок — на платформе Edvibe</h2>
-  <p class="lead">Интерактивные упражнения с автоматической проверкой: сразу видно, где ошибка.</p>
-  <div class="cap">Сопоставьте выражение и объяснение</div>
-  <img class="shot" src="assets/match.jpg" alt="">
+  <div class="box accent" style="font-size:9.5pt">👀 Это только <b>скриншоты</b> — в PDF на них нажимать нельзя. В полном курсе вы выполняете эти упражнения прямо на платформе Edvibe, а ответы проверяются автоматически.</div>
+  <div class="cap">Упражнение на сопоставление: выражение ↔ объяснение</div>
+  <div class="frame"><span class="badge">📷 Скриншот с Edvibe</span><img src="assets/match.jpg" alt=""></div>
   <div class="footer"><span>German Genie · Probelektion B2</span><span>6</span></div>
 </section>
 <section class="page">
-  <div class="cap">Перевод с русского на немецкий — выберите правильный вариант</div>
-  <img class="shot" src="assets/mc.jpg" alt="">
+  <div class="cap">Упражнение на перевод с выбором правильного варианта</div>
+  <div class="frame"><span class="badge">📷 Скриншот с Edvibe</span><img src="assets/mc.jpg" alt=""></div>
   <div class="cap">Вокабуляр с озвучкой</div>
-  <img class="shot" src="assets/vocab_short.jpg" alt="">
+  <div class="frame"><span class="badge">📷 Скриншот с Edvibe</span><img src="assets/vocab_short.jpg" alt=""></div>
   <div class="footer"><span>German Genie · Probelektion B2</span><span>7</span></div>
 </section>
 
