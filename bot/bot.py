@@ -280,6 +280,38 @@ async def on_paid(message: Message, command: CommandObject, bot: Bot) -> None:
         await message.answer(f"Отмечен как купивший, но сообщение не дошло: {e}", parse_mode=None)
 
 
+def fmt_time(ts: float | None) -> str:
+    if not ts:
+        return "—"
+    return datetime.fromtimestamp(ts, TIMEZONE).strftime("%d.%m %H:%M")
+
+
+@dp.message(Command("status"), F.from_user.id == ADMIN_CHAT_ID)
+async def on_status(message: Message, command: CommandObject) -> None:
+    """Только для админа: /status — ваша запись, /status 123456789 — запись клиента."""
+    m = re.fullmatch(r"\s*(?:tg)?(\d+)\s*", command.args or "")
+    uid = int(m.group(1)) if m else message.from_user.id
+    with db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+    if row is None:
+        await message.answer(f"id {uid} нет в базе (не нажимал /start или был сброшен).", parse_mode=None)
+        return
+    if row["offer_sent_at"]:
+        reminder_plan = fmt_time(row["offer_sent_at"] + REMINDER_DELAY_HOURS * 3600)
+    else:
+        reminder_plan = "после предложения"
+    await message.answer(
+        f"{user_label(row['first_name'], row['username'], uid)}\n"
+        f"Старт: {fmt_time(row['started_at'])}\n"
+        f"Предложение: запланировано {fmt_time(row['offer_due_at'])}, отправлено {fmt_time(row['offer_sent_at'])}\n"
+        f"Напоминание: запланировано {reminder_plan}, отправлено {fmt_time(row['reminder_sent_at'])}\n"
+        f"Купил: {'да' if row['paid'] else 'нет'} · Отписался: {'да' if row['stopped'] else 'нет'}\n"
+        f"Тихие часы {QUIET_START}:00–{QUIET_END}:00 (сейчас {'тихо' if is_quiet_time() else 'можно отправлять'})\n"
+        f"Время по Германии.",
+        parse_mode=None,
+    )
+
+
 REPLY_ID_RE = re.compile(r"\(id (\d+)\)")
 
 
@@ -347,6 +379,10 @@ async def main() -> None:
         raise SystemExit(f"Не заданы переменные окружения: {', '.join(missing)}")
 
     init_db()
+    log.info(
+        "База: %s, подписчиков: %s. Предложение через %g мин, напоминание через %g ч, тихие часы %s–%s",
+        DB_PATH, stats()["total"], OFFER_DELAY_MINUTES, REMINDER_DELAY_HOURS, QUIET_START, QUIET_END,
+    )
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     asyncio.create_task(offer_scheduler(bot))
     log.info("Бот запущен")
