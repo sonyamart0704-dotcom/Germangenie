@@ -7,6 +7,8 @@
 """
 
 import asyncio
+import hashlib
+import hmac
 import logging
 import os
 import re
@@ -17,6 +19,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -43,6 +46,13 @@ REMINDER_DELAY_HOURS = float(os.getenv("REMINDER_DELAY_HOURS", "24"))
 QUIET_START = int(os.getenv("QUIET_START", "22"))
 QUIET_END = int(os.getenv("QUIET_END", "9"))
 TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Europe/Berlin"))
+# Публичный адрес бота на Railway (Settings → Networking → Generate Domain), например
+# https://germangenie-production.up.railway.app — тогда нажатия «Купить» считаются.
+# Без него кнопка ведёт прямо в Stripe, как раньше.
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
+if PUBLIC_URL and not PUBLIC_URL.startswith("http"):
+    PUBLIC_URL = "https://" + PUBLIC_URL
+PORT = int(os.getenv("PORT", "8080"))
 TRIAL_FILE = Path(os.getenv("TRIAL_FILE", str(BASE_DIR / "files" / "probe.pdf")))
 DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "bot.db"))
 CHECK_INTERVAL_SECONDS = 30
@@ -79,6 +89,9 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN reminder_sent_at REAL")
         if "paid" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN paid INTEGER DEFAULT 0")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS buy_clicks (user_id INTEGER, source TEXT, clicked_at REAL)"
+        )
 
 
 def register_user(user_id: int, first_name: str, username: str | None, source: str | None) -> bool:
@@ -152,7 +165,17 @@ def stats() -> dict:
             "offers": q("SELECT COUNT(*) FROM users WHERE offer_sent_at IS NOT NULL"),
             "reminders": q("SELECT COUNT(*) FROM users WHERE reminder_sent_at IS NOT NULL"),
             "paid": q("SELECT COUNT(*) FROM users WHERE paid = 1"),
+            "clickers": q("SELECT COUNT(DISTINCT user_id) FROM buy_clicks"),
+            "clicks": q("SELECT COUNT(*) FROM buy_clicks"),
         }
+
+
+def record_click(user_id: int, source: str) -> bool:
+    """Записывает нажатие «Купить». Возвращает True, если человек нажал впервые."""
+    with db() as conn:
+        first = conn.execute("SELECT 1 FROM buy_clicks WHERE user_id = ? LIMIT 1", (user_id,)).fetchone() is None
+        conn.execute("INSERT INTO buy_clicks VALUES (?, ?, ?)", (user_id, source, time.time()))
+    return first
 
 
 # ---------- вспомогательное ----------
@@ -166,15 +189,26 @@ def is_quiet_time(now: datetime | None = None) -> bool:
 
 
 
-def payment_url(user_id: int) -> str:
+def stripe_url(user_id: int) -> str:
     """Ссылка Stripe с id пользователя — в Stripe будет видно, кто из бота оплатил."""
     sep = "&" if "?" in STRIPE_PAYMENT_LINK else "?"
     return f"{STRIPE_PAYMENT_LINK}{sep}client_reference_id=tg{user_id}"
 
 
-def buy_keyboard(user_id: int) -> InlineKeyboardMarkup:
+def click_token(user_id: int) -> str:
+    return hmac.new(BOT_TOKEN.encode(), f"buy:{user_id}".encode(), hashlib.sha256).hexdigest()[:12]
+
+
+def payment_url(user_id: int, source: str = "offer") -> str:
+    """Через адрес бота (считаем нажатие и перенаправляем в Stripe) или напрямую в Stripe."""
+    if PUBLIC_URL:
+        return f"{PUBLIC_URL}/buy/{user_id}/{click_token(user_id)}?src={source}"
+    return stripe_url(user_id)
+
+
+def buy_keyboard(user_id: int, source: str = "offer") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text=TEXTS["buy_button"], url=payment_url(user_id))]]
+        inline_keyboard=[[InlineKeyboardButton(text=TEXTS["buy_button"], url=payment_url(user_id, source))]]
     )
 
 
@@ -233,7 +267,7 @@ async def on_help(message: Message) -> None:
 
 @dp.message(Command("buy"))
 async def on_buy(message: Message) -> None:
-    await message.answer(TEXTS["offer"], reply_markup=buy_keyboard(message.from_user.id))
+    await message.answer(TEXTS["offer"], reply_markup=buy_keyboard(message.from_user.id, "buy"))
 
 
 @dp.message(Command("stats"), F.from_user.id == ADMIN_CHAT_ID)
@@ -243,6 +277,8 @@ async def on_stats(message: Message) -> None:
     await message.answer(
         f"Подписчиков всего: {s['total']}\nАктивных: {s['active']}\nПолучили предложение: {s['offers']}\n"
         f"Получили напоминание: {s['reminders']}\nОтмечены как купившие: {s['paid']}\n"
+        f"Нажали «Купить»: {s['clickers']} чел. ({s['clicks']} нажатий)"
+        f"{'' if PUBLIC_URL else ' — счётчик выключен, нет PUBLIC_URL'}\n"
         f"Конверсия (купили / получили предложение): {conv}\n"
         f"Предложение через {OFFER_DELAY_MINUTES:g} мин, напоминание через {REMINDER_DELAY_HOURS:g} ч, "
         f"тихие часы {QUIET_START}:00–{QUIET_END}:00",
@@ -296,6 +332,8 @@ async def on_status(message: Message, command: CommandObject) -> None:
     if row is None:
         await message.answer(f"id {uid} нет в базе (не нажимал /start или был сброшен).", parse_mode=None)
         return
+    with db() as conn:
+        clicks = conn.execute("SELECT COUNT(*) FROM buy_clicks WHERE user_id = ?", (uid,)).fetchone()[0]
     if row["offer_sent_at"]:
         reminder_plan = fmt_time(row["offer_sent_at"] + REMINDER_DELAY_HOURS * 3600)
     else:
@@ -305,6 +343,7 @@ async def on_status(message: Message, command: CommandObject) -> None:
         f"Старт: {fmt_time(row['started_at'])}\n"
         f"Предложение: запланировано {fmt_time(row['offer_due_at'])}, отправлено {fmt_time(row['offer_sent_at'])}\n"
         f"Напоминание: запланировано {reminder_plan}, отправлено {fmt_time(row['reminder_sent_at'])}\n"
+        f"Нажимал «Купить»: {clicks} раз\n"
         f"Купил: {'да' if row['paid'] else 'нет'} · Отписался: {'да' if row['stopped'] else 'нет'}\n"
         f"Тихие часы {QUIET_START}:00–{QUIET_END}:00 (сейчас {'тихо' if is_quiet_time() else 'можно отправлять'})\n"
         f"Время по Германии.",
@@ -362,7 +401,7 @@ async def offer_scheduler(bot: Bot) -> None:
         for row in due_reminders():
             uid = row["user_id"]
             try:
-                await bot.send_message(uid, TEXTS["reminder"], reply_markup=buy_keyboard(uid))
+                await bot.send_message(uid, TEXTS["reminder"], reply_markup=buy_keyboard(uid, "reminder"))
                 mark_reminder_sent(uid)
             except TelegramForbiddenError:
                 stop_user(uid)
@@ -370,6 +409,42 @@ async def offer_scheduler(bot: Bot) -> None:
                 log.exception("Ошибка при отправке напоминания %s", uid)
             await asyncio.sleep(0.05)
         await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+
+
+# ---------- веб-адрес для кнопки «Купить» ----------
+async def handle_buy(request: web.Request) -> web.Response:
+    try:
+        uid = int(request.match_info["uid"])
+    except ValueError:
+        raise web.HTTPNotFound()
+    if not hmac.compare_digest(request.match_info["token"], click_token(uid)):
+        raise web.HTTPNotFound()
+    source = request.query.get("src", "")[:20]
+    try:
+        first = record_click(uid, source)
+        if first:
+            with db() as conn:
+                row = conn.execute("SELECT first_name, username FROM users WHERE user_id = ?", (uid,)).fetchone()
+            name = user_label(row["first_name"], row["username"], uid) if row else f"id {uid}"
+            await notify_admin(request.app["bot"], f"🛒 {name} нажал(а) «Купить» ({source or 'кнопка'})")
+    except Exception:  # счётчик не должен мешать оплате
+        log.exception("Не удалось записать нажатие %s", uid)
+    raise web.HTTPFound(stripe_url(uid))
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
+
+
+async def start_web(bot: Bot) -> None:
+    app = web.Application()
+    app["bot"] = bot
+    app.router.add_get("/", handle_health)
+    app.router.add_get("/buy/{uid}/{token}", handle_buy)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    log.info("Веб-адрес для кнопки «Купить»: %s (порт %s)", PUBLIC_URL or "не задан, ссылка ведёт прямо в Stripe", PORT)
 
 
 async def main() -> None:
@@ -385,6 +460,7 @@ async def main() -> None:
     )
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     asyncio.create_task(offer_scheduler(bot))
+    await start_web(bot)
     log.info("Бот запущен")
     await dp.start_polling(bot)
 
