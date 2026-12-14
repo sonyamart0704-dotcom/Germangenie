@@ -26,6 +26,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
+    CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -352,6 +353,84 @@ async def on_status(message: Message, command: CommandObject) -> None:
 
 
 REPLY_ID_RE = re.compile(r"\(id (\d+)\)")
+
+
+# ---------- рассылка (только для админа) ----------
+# Шаги: /broadcast → админ присылает сообщение (текст, фото, видео) → предпросмотр
+# с кнопками «Отправить с кнопкой Купить» / «Без кнопки» / «Отмена».
+BROADCAST: dict = {"awaiting": False, "message_id": None}
+
+
+def broadcast_recipients() -> list[int]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT user_id FROM users WHERE stopped = 0 AND paid = 0 AND user_id != ?", (ADMIN_CHAT_ID,)
+        ).fetchall()
+    return [r["user_id"] for r in rows]
+
+
+@dp.message(Command("broadcast"), F.from_user.id == ADMIN_CHAT_ID)
+async def on_broadcast(message: Message) -> None:
+    BROADCAST.update(awaiting=True, message_id=None)
+    await message.answer(
+        f"Рассылку получат {len(broadcast_recipients())} чел. (кто не отписался и не отмечен как купивший).\n\n"
+        "Пришлите следующим сообщением то, что нужно разослать: текст, фото или видео с подписью.\n"
+        "Передумали — /cancel",
+        parse_mode=None,
+    )
+
+
+@dp.message(Command("cancel"), F.from_user.id == ADMIN_CHAT_ID)
+async def on_cancel(message: Message) -> None:
+    BROADCAST.update(awaiting=False, message_id=None)
+    await message.answer("Рассылка отменена.", parse_mode=None)
+
+
+@dp.message(F.from_user.id == ADMIN_CHAT_ID, lambda m: BROADCAST["awaiting"])
+async def on_broadcast_content(message: Message, bot: Bot) -> None:
+    BROADCAST.update(awaiting=False, message_id=message.message_id)
+    n = len(broadcast_recipients())
+    await message.answer("👇 Так увидят сообщение (с кнопкой «Купить», если её выбрать):", parse_mode=None)
+    await bot.copy_message(message.chat.id, message.chat.id, message.message_id, reply_markup=buy_keyboard(message.from_user.id, "broadcast"))
+    await message.answer(
+        f"Отправить {n} чел.?",
+        parse_mode=None,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Отправить с кнопкой «Купить»", callback_data="bc:button")],
+            [InlineKeyboardButton(text="✅ Отправить без кнопки", callback_data="bc:plain")],
+            [InlineKeyboardButton(text="✖️ Отмена", callback_data="bc:cancel")],
+        ]),
+    )
+
+
+@dp.callback_query(F.data.startswith("bc:"), F.from_user.id == ADMIN_CHAT_ID)
+async def on_broadcast_confirm(call: CallbackQuery, bot: Bot) -> None:
+    action = call.data.split(":", 1)[1]
+    msg_id = BROADCAST["message_id"]
+    BROADCAST.update(awaiting=False, message_id=None)
+    await call.message.edit_reply_markup(reply_markup=None)
+    if action == "cancel" or msg_id is None:
+        await call.answer("Отменено")
+        await call.message.answer("Рассылка отменена.", parse_mode=None)
+        return
+    await call.answer("Отправляю…")
+    sent = blocked = failed = 0
+    for uid in broadcast_recipients():
+        try:
+            markup = buy_keyboard(uid, "broadcast") if action == "button" else None
+            await bot.copy_message(uid, ADMIN_CHAT_ID, msg_id, reply_markup=markup)
+            sent += 1
+        except TelegramForbiddenError:  # заблокировал бота
+            stop_user(uid)
+            blocked += 1
+        except Exception:
+            log.exception("Ошибка рассылки %s", uid)
+            failed += 1
+        await asyncio.sleep(0.05)
+    await call.message.answer(
+        f"Рассылка готова ✅\nДоставлено: {sent}\nЗаблокировали бота: {blocked}\nОшибки: {failed}",
+        parse_mode=None,
+    )
 
 
 @dp.message(F.from_user.id == ADMIN_CHAT_ID, F.reply_to_message)
