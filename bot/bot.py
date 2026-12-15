@@ -42,6 +42,8 @@ ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "0") or 0)
 OFFER_DELAY_MINUTES = float(os.getenv("OFFER_DELAY_MINUTES", "60"))
 # Через сколько часов после предложения напомнить тем, кто не купил (0 — не напоминать)
 REMINDER_DELAY_HOURS = float(os.getenv("REMINDER_DELAY_HOURS", "24"))
+# Через сколько часов после напоминания — последнее сообщение «Что помешало?» (0 — не отправлять)
+FOLLOWUP_DELAY_HOURS = float(os.getenv("FOLLOWUP_DELAY_HOURS", "48"))
 # Тихие часы: с QUIET_START до QUIET_END бот не присылает предложения и напоминания
 # (они уйдут утром). Одинаковые значения — тихие часы выключены.
 QUIET_START = int(os.getenv("QUIET_START", "22"))
@@ -88,6 +90,9 @@ def init_db() -> None:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
         if "reminder_sent_at" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN reminder_sent_at REAL")
+        if "followup_sent_at" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN followup_sent_at REAL")
+        conn.execute("CREATE TABLE IF NOT EXISTS feedback (user_id INTEGER, reason TEXT, at REAL)")
         if "paid" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN paid INTEGER DEFAULT 0")
         conn.execute(
@@ -147,6 +152,22 @@ def mark_reminder_sent(user_id: int) -> None:
         conn.execute("UPDATE users SET reminder_sent_at = ? WHERE user_id = ?", (time.time(), user_id))
 
 
+def due_followups() -> list[sqlite3.Row]:
+    if FOLLOWUP_DELAY_HOURS <= 0:
+        return []
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM users WHERE stopped = 0 AND paid = 0 AND reminder_sent_at IS NOT NULL "
+            "AND followup_sent_at IS NULL AND reminder_sent_at <= ?",
+            (time.time() - FOLLOWUP_DELAY_HOURS * 3600,),
+        ).fetchall()
+
+
+def mark_followup_sent(user_id: int) -> None:
+    with db() as conn:
+        conn.execute("UPDATE users SET followup_sent_at = ? WHERE user_id = ?", (time.time(), user_id))
+
+
 def mark_paid(user_id: int) -> bool:
     with db() as conn:
         return conn.execute("UPDATE users SET paid = 1 WHERE user_id = ?", (user_id,)).rowcount > 0
@@ -165,6 +186,7 @@ def stats() -> dict:
             "active": q("SELECT COUNT(*) FROM users WHERE stopped = 0"),
             "offers": q("SELECT COUNT(*) FROM users WHERE offer_sent_at IS NOT NULL"),
             "reminders": q("SELECT COUNT(*) FROM users WHERE reminder_sent_at IS NOT NULL"),
+            "followups": q("SELECT COUNT(*) FROM users WHERE followup_sent_at IS NOT NULL"),
             "paid": q("SELECT COUNT(*) FROM users WHERE paid = 1"),
             "clickers": q("SELECT COUNT(DISTINCT user_id) FROM buy_clicks"),
             "clicks": q("SELECT COUNT(*) FROM buy_clicks"),
@@ -277,11 +299,13 @@ async def on_stats(message: Message) -> None:
     conv = f"{s['paid'] / s['offers'] * 100:.0f}%" if s["offers"] else "—"
     await message.answer(
         f"Подписчиков всего: {s['total']}\nАктивных: {s['active']}\nПолучили предложение: {s['offers']}\n"
-        f"Получили напоминание: {s['reminders']}\nОтмечены как купившие: {s['paid']}\n"
+        f"Получили напоминание: {s['reminders']}\nПолучили «Что помешало?»: {s['followups']}\nОтмечены как купившие: {s['paid']}\n"
         f"Нажали «Купить»: {s['clickers']} чел. ({s['clicks']} нажатий)"
         f"{'' if PUBLIC_URL else ' — счётчик выключен, нет PUBLIC_URL'}\n"
         f"Конверсия (купили / получили предложение): {conv}\n"
+        f"{feedback_summary()}"
         f"Предложение через {OFFER_DELAY_MINUTES:g} мин, напоминание через {REMINDER_DELAY_HOURS:g} ч, "
+        f"«Что помешало?» ещё через {FOLLOWUP_DELAY_HOURS:g} ч, "
         f"тихие часы {QUIET_START}:00–{QUIET_END}:00",
         parse_mode=None,
     )
@@ -344,6 +368,7 @@ async def on_status(message: Message, command: CommandObject) -> None:
         f"Старт: {fmt_time(row['started_at'])}\n"
         f"Предложение: запланировано {fmt_time(row['offer_due_at'])}, отправлено {fmt_time(row['offer_sent_at'])}\n"
         f"Напоминание: запланировано {reminder_plan}, отправлено {fmt_time(row['reminder_sent_at'])}\n"
+        f"«Что помешало?»: отправлено {fmt_time(row['followup_sent_at'])}\n"
         f"Нажимал «Купить»: {clicks} раз\n"
         f"Купил: {'да' if row['paid'] else 'нет'} · Отписался: {'да' if row['stopped'] else 'нет'}\n"
         f"Тихие часы {QUIET_START}:00–{QUIET_END}:00 (сейчас {'тихо' if is_quiet_time() else 'можно отправлять'})\n"
@@ -353,6 +378,46 @@ async def on_status(message: Message, command: CommandObject) -> None:
 
 
 REPLY_ID_RE = re.compile(r"\(id (\d+)\)")
+
+
+# ---------- «Что помешало?» ----------
+FEEDBACK_REASONS = {
+    "price": "💶 Цена",
+    "time": "⏰ Нет времени",
+    "level": "🤔 Не уверен(а) в уровне",
+    "other": "✍️ Другое",
+}
+
+
+def followup_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"why:{key}")] for key, label in FEEDBACK_REASONS.items()]
+    rows.append([InlineKeyboardButton(text=TEXTS["buy_button"], url=payment_url(user_id, "followup"))])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def feedback_summary() -> str:
+    with db() as conn:
+        rows = conn.execute("SELECT reason, COUNT(DISTINCT user_id) n FROM feedback GROUP BY reason").fetchall()
+    if not rows:
+        return ""
+    parts = [f"{FEEDBACK_REASONS.get(r['reason'], r['reason'])} — {r['n']}" for r in rows]
+    return "Что помешало: " + ", ".join(parts) + "\n"
+
+
+@dp.callback_query(F.data.startswith("why:"))
+async def on_feedback(call: CallbackQuery, bot: Bot) -> None:
+    reason = call.data.split(":", 1)[1]
+    if reason not in FEEDBACK_REASONS:
+        await call.answer()
+        return
+    user = call.from_user
+    with db() as conn:
+        conn.execute("INSERT INTO feedback VALUES (?, ?, ?)", (user.id, reason, time.time()))
+    await call.answer("Спасибо!")
+    await call.message.answer(TEXTS[f"why_{reason}"], reply_markup=buy_keyboard(user.id, f"why_{reason}"))
+    await notify_admin(
+        bot, f"📝 {user_label(user.first_name, user.username, user.id)} ответил(а) «Что помешало?»: {FEEDBACK_REASONS[reason]}"
+    )
 
 
 # ---------- рассылка (только для админа) ----------
@@ -477,6 +542,16 @@ async def offer_scheduler(bot: Bot) -> None:
             except Exception:
                 log.exception("Ошибка при отправке предложения %s", uid)
             await asyncio.sleep(0.05)  # бережём лимиты Telegram
+        for row in due_followups():
+            uid = row["user_id"]
+            try:
+                await bot.send_message(uid, TEXTS["followup"], reply_markup=followup_keyboard(uid))
+                mark_followup_sent(uid)
+            except TelegramForbiddenError:
+                stop_user(uid)
+            except Exception:
+                log.exception("Ошибка при отправке «Что помешало?» %s", uid)
+            await asyncio.sleep(0.05)
         for row in due_reminders():
             uid = row["user_id"]
             try:
